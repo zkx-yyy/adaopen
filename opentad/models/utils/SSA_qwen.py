@@ -93,7 +93,8 @@ class SSA(nn.Module):
                  lambda_bg=0.2,
                  raw_dim=3584,
                  max_T=4096,
-                 pe_init_std=0.02
+                 pe_init_std=0.02,
+                 pooled_dir=None
                  ):
         super().__init__()
 
@@ -104,7 +105,7 @@ class SSA(nn.Module):
         self.raw_dim = raw_dim
         self.max_T = max_T
 
-        self.pooled_dir = "/nvme3/stu04/qwen/data/thumos_hidden/frames_pooled"  # video_pooled
+        self.pooled_dir = pooled_dir or "data/thumos-14/qwen/frames_pooled"
 
         self.proj_in = nn.Linear(raw_dim, dim, bias=True)
 
@@ -185,9 +186,14 @@ class SSA(nn.Module):
             frame_idx = pack["frame_idx"].to(torch.long)  # [N]
             pooled = pack["pooled"]  # [N, D]
 
-            # 要求 frame_idx 单调递增（上游 stride 抽帧一般是递增）:contentReference[oaicite:4]{index=4}
-            # 用 searchsorted 做 O(T log N) 的索引定位
-            pos = torch.searchsorted(frame_idx, inds)   # [T] 获取meat_inds在全部frame_idx里的索引,用于提取对应的pooled
+            if inds.numel() != T:
+                raise ValueError(f"{video_name}: expected {T} frame indices, got {inds.numel()}")
+            inds = inds.reshape(-1)
+            right = torch.searchsorted(frame_idx, inds).clamp(max=frame_idx.numel() - 1)
+            left = (right - 1).clamp(min=0)
+            left_distance = (inds - frame_idx[left]).abs()
+            right_distance = (frame_idx[right] - inds).abs()
+            pos = torch.where(left_distance <= right_distance, left, right)
             feat_TD = pooled[pos]  # [T, D]
             b_feats.append(feat_TD)
 
@@ -200,7 +206,7 @@ class SSA(nn.Module):
 
         return video_BTD
 
-    def forward(self, metas, t):
+    def forward(self, metas, t, valid_mask=None):
         """
         metas: list[dict] each has "video_name"
         T: int
@@ -214,6 +220,7 @@ class SSA(nn.Module):
             repeat_mode="expand",
         )  # last_hidden_state: [B, T, D]
 
+        last_hidden_state = last_hidden_state.to(dtype=self.proj_in.weight.dtype)
         x = self.proj_in(last_hidden_state)   # BTC
 
         # ====== epoch-level debug (print once per epoch) ======
@@ -265,7 +272,15 @@ class SSA(nn.Module):
         #             f"||x0-xT||={diff:.4e}, ratio={ratio:.4e}"
         #         )
 
-        SeqAttn = self.SeqAttn_layer(x_pe)   # BTC
+        if valid_mask is not None:
+            valid_mask = valid_mask.to(device=x_pe.device, dtype=x_pe.dtype)
+            if valid_mask.shape != x_pe.shape[:2]:
+                raise ValueError(f"valid_mask must be {tuple(x_pe.shape[:2])}, got {tuple(valid_mask.shape)}")
+            x_pe = x_pe * valid_mask.unsqueeze(-1)
+
+        SeqAttn = self.SeqAttn_layer(x_pe)
+        if valid_mask is not None:
+            SeqAttn = SeqAttn * valid_mask.unsqueeze(-1)
         return SeqAttn
 
 
@@ -305,3 +320,4 @@ class SSA(nn.Module):
         pack = torch.load(p, map_location="cpu")
         assert "frame_idx" in pack and "pooled" in pack, f"{p} missing keys, got {list(pack.keys())}"
         return pack  # {"frame_idx": [N], "pooled": [N,D], ...}
+

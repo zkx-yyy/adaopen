@@ -84,6 +84,8 @@ def eval_one_epoch(
             logger.info("Evaluation starts...")
             metrics_dict = evaluator.evaluate()
             evaluator.logging(logger)
+            return metrics_dict
+    return None
 
 
 def gather_ddp_results(world_size, result_dict, post_cfg):

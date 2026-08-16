@@ -1,4 +1,6 @@
 import copy
+import importlib.util
+import os
 import torch
 import torch.nn as nn
 from torch.nn.modules.batchnorm import _BatchNorm
@@ -8,9 +10,19 @@ from mmengine.dataset import Compose
 from mmengine.registry import MODELS as MM_BACKBONES
 from mmengine.runner import load_checkpoint
 from opentad.models.utils.temporal_align import label2frames    # for txt
-from opentad.models.backbones.git import GITFeatureExtractor
 from opentad.models.backbones.textguid_attn import VTModuel
 from opentad.models.utils.SSA_qwen import SSA
+
+
+def _load_info_nce_loss():
+    loss_path = os.path.join(os.path.dirname(__file__), "..", "losses", "masked_infoNCE_loss.py")
+    spec = importlib.util.spec_from_file_location("opentad_masked_infoNCE_loss", loss_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.InfoNCELoss
+
+
+InfoNCELoss = _load_info_nce_loss()
 
 BACKBONES = MM_BACKBONES
 
@@ -25,7 +37,7 @@ class BackboneWrapper(nn.Module):    # wrapper封装
         # git_cfg = cfg.git_backbone
         model_cfg = copy.deepcopy(cfg)
         model_cfg.pop("custom")
-        model_cfg.pop("git_backbone")
+        model_cfg.pop("git_backbone", None)
 
         # build the backbone
         self.model = BACKBONES.build(model_cfg)
@@ -81,16 +93,25 @@ class BackboneWrapper(nn.Module):    # wrapper封装
             num_heads=model_cfg["backbone"]["num_heads"],
             mlp_ratio=model_cfg["backbone"]["mlp_ratio"],
             with_cp=model_cfg["backbone"]["with_cp"],
+            fusion_init_scale=getattr(custom_cfg, "fusion_init_scale", 0.1),
             # dropout=model_cfg["backbone"]["drop_path_rate"],  ### !
         )
 
-        # from opentad.models.losses.infoNCE_loss import InfoNCELoss
-        # self.loss_infonce = InfoNCELoss(temperature=0.07, bidirectional=True)
+        self.infonce_loss_weight = getattr(custom_cfg, "infonce_loss_weight", 0.5)
+        self.infonce_warmup_epochs = getattr(custom_cfg, "infonce_warmup_epochs", 0)
+        self.use_infonce = getattr(custom_cfg, "use_infonce", True)
+        self.loss_infonce = InfoNCELoss(
+            dim=model_cfg["backbone"]["embed_dims"],
+            temperature=getattr(custom_cfg, "infonce_temperature", 0.07),
+        )
         self.SSA = SSA(
             dim=model_cfg["backbone"]["embed_dims"],
             num_heads=model_cfg["backbone"]["num_heads"],
             mlp_ratio=model_cfg["backbone"]["mlp_ratio"],
             with_cp=model_cfg["backbone"]["with_cp"],
+            pooled_dir=getattr(custom_cfg, "qwen_feature_dir", None),
+            lambda_bg=getattr(custom_cfg, "infonce_lambda_bg", 0.2),
+            raw_dim=getattr(custom_cfg, "qwen_raw_dim", 3584),
         )
 
     def forward(self, frames, segments, gt_ids, text, metas=None, masks=None, **kwargs):  # "segments, text" for txt, kwargs生成类别矩阵, metas读取视频ID
@@ -109,7 +130,7 @@ class BackboneWrapper(nn.Module):    # wrapper封装
             training=False,  # for blending, which is not used in openTAD
         )
         # text_frames = copy.deepcopy(frames)
-        aligned_texts, frame_label_ids = label2frames(frames, segments, gt_ids, text)   # 都是BT  GIT版本需要
+        _, frame_class_ids = label2frames(frames, segments, gt_ids, text)
 
         # pre_processing_pipeline:                                                   # （2, 1, 3, 768, 160, 160）
         if self.pre_processing_pipeline is not None:                                 # b n c (t1 t) h w -> (b t1) n c t h w', t1=48
@@ -198,12 +219,24 @@ class BackboneWrapper(nn.Module):    # wrapper封装
         #     caption = self.SSA(caption, t2)
 
         # qwen版本
-        if self.training:
-            caption, SSA_loss = self.SSA(metas, T)   #BTC
-            caption = caption.permute(0, 2, 1)  # BCT
-        else:
-            caption = self.SSA(metas, T)   #BTC
-            caption = caption.permute(0, 2, 1)  # BCT
+        caption = self.SSA(metas, T, valid_mask=masks)
+        if self.training and self.use_infonce and self.infonce_loss_weight > 0:
+            visual_tokens = features.permute(0, 2, 1).contiguous()
+            frame_class_ids = frame_class_ids.to(device=visual_tokens.device)
+            current_epoch = kwargs.get("curr_epoch", 0)
+            warmup_scale = 1.0
+            if self.infonce_warmup_epochs > 0:
+                warmup_scale = min(1.0, float(current_epoch + 1) / self.infonce_warmup_epochs)
+            SSA_loss = self.loss_infonce(
+                visual_tokens.float(),
+                caption.float(),
+                class_ids=frame_class_ids,
+                valid_mask=masks,
+                lambda_bg=self.SSA.lambda_bg,
+            ) * (self.infonce_loss_weight * warmup_scale)
+        elif self.training:
+            SSA_loss = features.sum() * 0.0
+        caption = caption.permute(0, 2, 1)  # BCT
 
         # caption = caption.reshape(caption.shape[0]//t2, t2, -1).permute(0, 2, 1)   # BCT
 

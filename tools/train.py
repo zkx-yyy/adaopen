@@ -55,12 +55,11 @@ def main():
         cfg.merge_from_dict(args.cfg_options)
 
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    # 设置环境变量(如使用分布训练，debug时需设置这些参数,终端运行请注释)
-    os.environ["MASTER_ADDR"] = "localhost"  # 主节点的 IP 地址或者主机名
-    os.environ["MASTER_PORT"] = "29510"  # 主节点的端口号
-    os.environ["WORLD_SIZE"] = "1"  # 总进程数(几卡)
-    os.environ["RANK"] = "0"  # 当前进程的全局排名
-    os.environ["LOCAL_RANK"] = "7"  # 几号卡
+    os.environ.setdefault("MASTER_ADDR", "localhost")
+    os.environ.setdefault("MASTER_PORT", "29510")
+    os.environ.setdefault("WORLD_SIZE", "1")
+    os.environ.setdefault("RANK", "0")
+    os.environ.setdefault("LOCAL_RANK", "0")
     # DDP init
     args.local_rank = int(os.environ["LOCAL_RANK"])
     args.world_size = int(os.environ["WORLD_SIZE"])
@@ -194,12 +193,14 @@ def main():
     # train the detector
     logger.info("Training Starts...\n")
     val_loss_best = 1e6
+    best_map = -1.0
     val_start_epoch = cfg.workflow.get("val_start_epoch", 0)
+    checkpoint_start_epoch = cfg.workflow.get("checkpoint_start_epoch", 0)
     for epoch in range(resume_epoch + 1, max_epoch):
         train_loader.sampler.set_epoch(epoch)
 
         # train for one epoch
-        torch.autograd.set_detect_anomaly(True)
+        torch.autograd.set_detect_anomaly(getattr(cfg.workflow, "detect_anomaly", False))
         train_one_epoch(
             train_loader,
             model,
@@ -216,7 +217,10 @@ def main():
         )
 
         # save checkpoint
-        if (epoch == max_epoch - 1) or ((epoch + 1) % cfg.workflow.checkpoint_interval == 0):
+        should_save_regular = (epoch + 1) >= checkpoint_start_epoch and (
+            (epoch == max_epoch - 1) or ((epoch + 1) % cfg.workflow.checkpoint_interval == 0)
+        )
+        if should_save_regular:
             if args.rank == 0:
                 save_checkpoint(model, model_ema, optimizer, scheduler, epoch, work_dir=cfg.work_dir)
 
@@ -243,7 +247,7 @@ def main():
         # eval for one epoch                           # 评估，不读gt
         if epoch >= val_start_epoch:
             if (cfg.workflow.val_eval_interval > 0) and ((epoch + 1) % cfg.workflow.val_eval_interval == 0):
-                eval_one_epoch(
+                metrics_dict = eval_one_epoch(
                     test_loader,
                     model,
                     cfg,
@@ -254,6 +258,12 @@ def main():
                     world_size=args.world_size,
                     not_eval=args.not_eval,
                 )
+                if args.rank == 0 and metrics_dict is not None:
+                    curr_map = metrics_dict.get("average_mAP", metrics_dict.get("mAP", None))
+                    if curr_map is not None and curr_map > best_map:
+                        best_map = curr_map
+                        logger.info(f"New best mAP {best_map:.4f} at epoch {epoch}")
+                        save_best_checkpoint(model, model_ema, epoch, work_dir=cfg.work_dir)
     logger.info("Training Over...\n")
 
 

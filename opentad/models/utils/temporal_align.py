@@ -83,16 +83,14 @@ def label2frames(
     #
     # frame_label_ids = torch.stack(frame_label_ids, dim=0)  # [B, T] 区分动作与背景
 
-    # frame_label_ids for infoNCE_L2
-    frame_label_ids = []
+    # Foreground frames retain their action category; zero remains background.
+    frame_class_ids = []
     for idx, ids in zip(aligned_idx, gt_ids):
-        # idx: [T], 表示每帧属于第几个动作段 (0~N_b-1, -1表示背景)
-        # ids: [N_b], 每个动作段的类别 ID，例如 tensor([3, 5, 12])
-        per_t_ids = torch.full_like(idx, 0, dtype=torch.long)  # 默认0为背景
+        per_t_ids = torch.zeros_like(idx, dtype=torch.long)
         for i, class_id in enumerate(ids):
-            per_t_ids[idx == i] = (class_id + 1).long()   # +1 for label_ids=0 ≠ background
-        frame_label_ids.append(per_t_ids)
+            per_t_ids[idx == i] = class_id.long() + 1
+        frame_class_ids.append(per_t_ids)
 
-    frame_label_ids = torch.stack(frame_label_ids, dim=0)  # [B, T] 区分不同动作id与背景
+    frame_class_ids = torch.stack(frame_class_ids, dim=0)
 
-    return aligned_texts, frame_label_ids       # return aligned_idx
+    return aligned_texts, frame_class_ids

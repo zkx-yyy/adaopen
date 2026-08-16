@@ -25,11 +25,7 @@ def train_one_epoch(
     model.train()
 
     for iter_idx, data_dict in enumerate(train_loader):
-        curr_backbone_lr = None
-        if hasattr(model.module, "backbone"):  # if backbone exists
-            if model.module.backbone.freeze_backbone == False:  # not frozen
-                curr_backbone_lr = scheduler.get_last_lr()[0]
-        curr_det_lr = scheduler.get_last_lr()[-1]
+        group_lrs = scheduler.get_last_lr()
 
         n_class = len(train_loader.dataset.class_map)  # 生成类别矩阵用
 
@@ -47,7 +43,7 @@ def train_one_epoch(
 
         # forward pass
         with torch.cuda.amp.autocast(dtype=torch.float16, enabled=use_amp):        # amp:混合精度训练，加速训练节省显存
-            losses = model(**data_dict, n_class=n_class, return_loss=True)
+            losses = model(**data_dict, n_class=n_class, return_loss=True, curr_epoch=curr_epoch)
 
         # # === Gradient Contribution 监控 (放在 backward 前) ===
         # ssa = getattr(model.module.backbone, "SSA", None)
@@ -134,9 +130,10 @@ def train_one_epoch(
             block2 += "  origin_Loss={:.4f}".format(origin_loss_val)
 
             block3 = ["{:s}={:.4f}".format(key, value.avg) for key, value in losses_tracker.items() if key != "cost"]
-            block4 = "lr_det={:.1e}".format(curr_det_lr)
-            if curr_backbone_lr is not None:
-                block4 = "lr_backbone={:.1e}".format(curr_backbone_lr) + "  " + block4
+            block4 = "  ".join(
+                "lr_{}={:.1e}".format(group.get("group_name", index), lr)
+                for index, (group, lr) in enumerate(zip(optimizer.param_groups, group_lrs))
+            )
             block5 = "mem={:.0f}MB".format(torch.cuda.max_memory_allocated() / 1024.0 / 1024.0)
             logger.info("  ".join([block1, block2, "  ".join(block3), block4, block5]))
 

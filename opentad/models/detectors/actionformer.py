@@ -72,8 +72,10 @@ class ActionFormer(SingleStageDetector):
         else:
             x = inputs
 
-        # if "infonce_loss" in out:
-        #     losses["infonce_loss"] = 0.5*out["infonce_loss"]    # ！
+        if isinstance(x, dict):
+            if "infonce_loss" in x:
+                losses["infonce_loss"] = x["infonce_loss"]
+            x = x["features"]
 
         # pad the features and unsqueeze the mask for actionformer
         x, masks = self.pad_data(x, masks)           # 检查序列长度是否符合要求，否则进行填充

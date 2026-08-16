@@ -50,6 +50,10 @@ def build_optimizer(cfg, model, logger):
 
 
     # merge the optim_groups
+    for index, group in enumerate(backbone_optim_groups):
+        group.setdefault("group_name", f"backbone_{index}")
+    for index, group in enumerate(det_optim_groups):
+        group.setdefault("group_name", f"detector_{index}")
     optim_groups = backbone_optim_groups + det_optim_groups    # + git_optim_groups
 
     if optimizer_type == "AdamW":
@@ -135,6 +139,7 @@ def get_backbone_optim_groups(cfg, model, logger):
                 params=rest_params_list,
                 lr=cfg["lr"],
                 weight_decay=cfg["weight_decay"],
+                group_name="backbone_rest",
             )
         )
 
@@ -145,6 +150,7 @@ def get_backbone_optim_groups(cfg, model, logger):
                     params=custom_params_list[i],
                     lr=cfg["custom"][i]["lr"],
                     weight_decay=cfg["custom"][i]["weight_decay"],
+                    group_name=custom_name,
                 )
             )
     return backbone_optim_groups

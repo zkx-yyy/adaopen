@@ -106,7 +106,7 @@ class VerbGuidedCA(nn.Module):    # 视觉塔
     Q = visual, K = text, V = text.
     """
 
-    def __init__(self, dim, num_heads=8, dropout=0.0, use_gamma=False):
+    def __init__(self, dim, num_heads=8, dropout=0.0, use_gamma=False, fusion_init_scale=0.1):
         """
         Args:
             dim (int): embedding dimension
@@ -129,6 +129,7 @@ class VerbGuidedCA(nn.Module):    # 视觉塔
         self.dropout_p = dropout
 
         self.use_gamma = use_gamma
+        self.fusion_scale = nn.Parameter(torch.tensor(float(fusion_init_scale)))
         # if use_gamma:
         #     # self.gamma = nn.Parameter(torch.tensor(1.0)) # 标量
         #     self.gamma = nn.Parameter(torch.ones(1, 1, dim)*0.5) # 逐通道
@@ -296,7 +297,6 @@ class VerbGuidedCA(nn.Module):    # 视觉塔
         K = self.k_proj(x_text).reshape(B_t, T_t, self.num_heads, self.head_dim).transpose(1, 2)    # [B, H, T_t, D_head]
         V = self.v_proj(x_text).reshape(B_t, T_t, self.num_heads, self.head_dim).transpose(1, 2)  # [B, H, T_t, D_head]
 
-        self._debug_qkv_stats(Q, K, V, name="VISxTEXT", heads_to_check=(0, 3, 7), do_svd=False)
         # Attention
         # attn_scores = (Q @ K.transpose(-2, -1)) / (self.head_dim ** 0.5)  # [B, H, T_v, T_t]
         # attn_probs = F.softmax(attn_scores, dim=-1)
@@ -334,11 +334,7 @@ class VerbGuidedCA(nn.Module):    # 视觉塔
         #     fused = x_visual + attn_output
 
         # # gated fuse
-        if self.use_gamma:
-            gate = self.gate_fc(torch.cat([x_visual, attn_output], dim=-1))
-            fused = (1 - gate) * x_visual + gate * attn_output
-        else:
-            fused = attn_output
+        fused = torch.tanh(self.fusion_scale) * attn_output
 
         # BTC → BCT
         # fused = fused.permute(0, 2, 1)  # [B, C, T_v]
@@ -416,7 +412,8 @@ class VTBlock(nn.Module):
                  mlp_ratio,
                  with_cp=False,
                  dropout=0.0,
-                 act_cfg: ConfigType = dict(type="GELU"),):
+                 act_cfg: ConfigType = dict(type="GELU"),
+                 fusion_init_scale=0.1):
         super().__init__()
 
         self.with_cp = with_cp
@@ -424,7 +421,7 @@ class VTBlock(nn.Module):
         self.norm_v1 = nn.LayerNorm(dim, eps=1e-6)
         self.norm_t1 = nn.LayerNorm(dim, eps=1e-6)
 
-        self.v_attn = VerbGuidedCA(dim, num_heads)
+        self.v_attn = VerbGuidedCA(dim, num_heads, fusion_init_scale=fusion_init_scale)
         # self.t_attn = VisualGuidedCA(dim, num_heads)
         self.drop_path = nn.Identity() # 也可以self.dropout_v = nn.Dropout(dropout)  # dropout = 0.1
 
@@ -483,7 +480,8 @@ class VTModuel(nn.Module):
                  dropout=0.0,
                  num_layers=3,
                  hidden_ratio=4, # for MLP
-                 act_cfg: ConfigType = dict(type="GELU"),):
+                 act_cfg: ConfigType = dict(type="GELU"),
+                 fusion_init_scale=0.1):
         super().__init__()
 
         # self.proj_visual =nn.LayerNorm(dim, eps=1e-6)
@@ -501,6 +499,7 @@ class VTModuel(nn.Module):
                 with_cp=with_cp,
                 dropout=dropout,
                 act_cfg=act_cfg,
+                fusion_init_scale=fusion_init_scale,
             )
             for _ in range(num_layers)
         ])
